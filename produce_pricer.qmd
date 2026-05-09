@@ -1,0 +1,420 @@
+---
+title: "produce_pricer"
+author: "Jess Chen and Claude LLM"
+format: html
+editor: visual
+---
+
+## Produce Pricer Tool
+
+This tool has been created to help a soup kitchen streamline their weekly food donation management process. Each week a product inventory is created with donations for the week. This list requires manual lookups on a vendor webpage to calculate total cost of donations, which is required to be reported back to the donor. This produce_pricer tool was written to replace the manual time intensive online look up process to allow volunteers to focus on more value added activities.
+
+One caveat to this work is that we have not received approval from the vendor to scrape their webpage, therefore, we are scraping a publicly available price list online (Park Slope Food Coop) first to make sure the tool is working before incorporating it into processes.
+
+## Configuration
+
+First we create a configuration panel so that we can adjust inputs easily.
+
+```{r config}
+# --- URLs ---
+INGREDIENTS_URL <- "https://raw.githubusercontent.com/JessChen0/produce_pricer/refs/heads/main/ingredients_sample.csv"
+PRICE_URL       <- "https://www.foodcoop.com/produce"
+
+# --- Settings ---
+MATCH_THRESHOLD <- 0.35   # fuzzy match sensitivity: lower = stricter (0–1)
+OUTPUT_FILE     <- "estimated_costs.csv"
+PRICE_CACHE     <- "realvendor_prices.csv"   # rename when switching to Real vendor
+RESCRAPE        <- TRUE   # set FALSE after first run to reuse cached prices
+```
+
+## Load Libraries
+
+```{r libraries, message=FALSE, warning=FALSE}
+library(rvest)
+library(dplyr)
+library(stringr)
+library(stringdist)
+library(readr)
+library(tidyr)
+```
+
+## Step 1: Scrape Vendor Price List
+
+```{r scrape}
+scrape_prices <- function(url) {
+  message("Scraping prices from: ", url)
+
+  page <- tryCatch(
+    read_html(url),
+    error = function(e) stop(
+      "Could not load price page.\n",
+      "Check your internet connection or whether the page structure changed.\n",
+      e$message
+    )
+  )
+
+  rows <- page %>% html_nodes("table tr")
+
+  results <- lapply(rows, function(row) {
+    cells <- row %>% html_nodes("td") %>% html_text(trim = TRUE)
+    if (length(cells) >= 2) return(cells[1:min(4, length(cells))])
+    NULL
+  })
+  results <- Filter(Negate(is.null), results)
+
+  if (length(results) == 0) {
+    stop("No table rows found — the page structure may have changed.")
+  }
+
+  df <- as.data.frame(
+    do.call(rbind, lapply(results, function(x) { length(x) <- 4; x })),
+    stringsAsFactors = FALSE
+  )
+  colnames(df) <- c("raw_name", "price_raw", "organic", "origin")
+
+  df <- df %>%
+    filter(!is.na(raw_name), raw_name != "", raw_name != "Name") %>%
+    mutate(
+      clean_name = raw_name %>%
+        str_to_lower() %>%
+        str_remove_all("\\(.*?\\)") %>%
+        str_remove_all("\\d+(\\.\\d+)?(oz|lb|lbs|ct|#|pack|bag|bunch|pint|tray|cup)") %>%
+        str_remove_all("[^a-z ]") %>%
+        str_squish(),
+
+      price_numeric = price_raw %>%
+        str_extract("\\d+\\.\\d+|\\d+") %>%
+        as.numeric(),
+
+      price_unit = price_raw %>%
+        str_extract("per pound|per bunch|each|per pint|per lb") %>%
+        str_replace("per pound|per lb", "per_lb") %>%
+        str_replace("per bunch", "per_bunch") %>%
+        replace_na("each")
+    ) %>%
+    filter(!is.na(price_numeric)) %>%
+    select(raw_name, clean_name, price_numeric, price_unit, organic, origin)
+
+  message("Found ", nrow(df), " priced items.")
+  df
+}
+
+# Run scrape (or load cache)
+if (RESCRAPE || !file.exists(PRICE_CACHE)) {
+  prices <- scrape_prices(PRICE_URL)
+  write_csv(prices, PRICE_CACHE)
+  message("Price list saved to: ", PRICE_CACHE)
+} else {
+  prices <- read_csv(PRICE_CACHE, show_col_types = FALSE)
+  message("Loaded ", nrow(prices), " cached prices from: ", PRICE_CACHE)
+}
+
+head(prices, 10)
+```
+
+## Step 2: Load & Clean Ingredients Inventory
+
+Next we load the weekly inventory list, which will be stored in github and updated each week. Even though in the sample ingredients sheet, weight in lbs was provided, in reality this is also a manual input. The tool has been built to calculate the weight in lbs (weight_lbs) based on the ingredient name and make a separate column to indicate how the weight was derived.
+
+```{r load_ingredients}
+load_ingredients <- function(url) {
+  message("Loading ingredients from: ", url)
+
+  raw <- read_csv(url, col_names = TRUE, show_col_types = FALSE)
+  cols <- colnames(raw)
+
+  # Auto-detect columns by name
+  name_col   <- cols[str_detect(str_to_lower(cols), "ingredient|item|product|name")][1]
+  weight_col <- cols[str_detect(str_to_lower(cols), "weight|lbs|lb|quantity")][1]
+  notes_col  <- cols[str_detect(str_to_lower(cols), "other|note|baldor|sku|code")][1]
+
+  if (is.na(name_col))   stop("Cannot find ingredient name column.")
+  if (is.na(weight_col)) stop("Cannot find weight column.")
+
+  message("Columns detected — Name: '", name_col,
+          "'  Weight: '", weight_col,
+          "'  Notes/SKU: '", ifelse(is.na(notes_col), "not found", notes_col), "'")
+
+  raw %>%
+    rename(ingredient = all_of(name_col), weight_lbs = all_of(weight_col)) %>%
+    mutate(notes = if (!is.na(notes_col)) .data[[notes_col]] else NA_character_) %>%
+    select(ingredient, weight_lbs, notes) %>%
+
+    # Drop header/section/total rows
+    filter(
+      !is.na(ingredient),
+      !str_detect(str_to_lower(as.character(ingredient)),
+                  "^total|^ingredient|^item|^product|^vegetable|^fruit|^meat|^dairy|^seafood|^cheese|^bakery"),
+      !is.na(weight_lbs)
+    ) %>%
+    mutate(
+      weight_lbs = sapply(ingredient, function(x) {
+  
+  # Pattern 2 — Quantity x unit weight (e.g. "4 x 3lbs", "5x12oz")
+  mult <- str_match(x, "(\\d+\\.?\\d*)\\s*[xX]\\s*(\\d+\\.?\\d*)\\s*(oz|lbs?)")
+  if (!is.na(mult[1])) {
+    qty    <- as.numeric(mult[2])
+    weight <- as.numeric(mult[3])
+    unit   <- mult[4]
+    total  <- qty * weight
+    return(if (str_detect(unit, "oz")) round(total / 16, 3) else total)
+  }
+  
+  # Pattern 1 & 3 — Simple weight anywhere in name (e.g. "26.8lb", "130lbs")
+  simple <- str_match(x, "(\\d+\\.?\\d*)\\s*(oz|lbs?)")
+  if (!is.na(simple[1])) {
+    weight <- as.numeric(simple[2])
+    unit   <- simple[3]
+    return(if (str_detect(unit, "oz")) round(weight / 16, 3) else weight)
+  }
+  
+  # No pattern matched — flag for manual update
+  return(NA)
+}),
+
+# Flag rows where weight could not be extracted
+weight_lbs_source = sapply(ingredient, function(x) {
+  if (str_detect(x, "(\\d+\\.?\\d*)\\s*[xX]\\s*(\\d+\\.?\\d*)\\s*(oz|lbs?)")) return("calculated: qty x unit")
+  if (str_detect(x, "(\\d+\\.?\\d*)\\s*(oz|lbs?)"))                             return("extracted from name")
+  return("TO BE UPDATED")
+}),
+
+      # Extract SKU codes from notes (e.g. BEA01P, URBV03, ZCU1RT)
+      sku = notes %>%
+        str_extract("\\b[A-Z]{2,4}\\d{1,4}[A-Z0-9]*\\b") %>%
+        na_if(""),
+
+      # Clean name for fuzzy matching
+      clean_name = ingredient %>%
+        str_to_lower() %>%
+        str_remove_all("\\(.*?\\)") %>%
+        str_remove_all("\\d+(\\.\\d+)?\\s*(x|lbs?|oz|ct|boxes?|bags?|btl|packs?)") %>%
+        str_remove_all("pero family farms?|cal-?organic|del monte") %>%
+        str_remove_all("[^a-z ]") %>%
+        str_squish()
+    ) %>%
+    filter(!is.na(ingredient))
+}
+
+ingredients <- load_ingredients(INGREDIENTS_URL)
+message("Loaded ", nrow(ingredients), " ingredients.")
+head(ingredients, 10)
+```
+
+## Step 3: Fuzzy Match Ingredients to Prices
+
+Next, we use "fuzzy matching" to match produce from both lists. The LLM I chose used the Jaro-Winkler (jw) method of fuzzy logic, this is good for short strings as it gives extra credit for beginning two string matches. Furthermore, a threshold is currently set at 0.35 but can be changed in the configuration of this tool.
+
+```{r match}
+match_prices <- function(ingredients, prices, threshold = MATCH_THRESHOLD) {
+  sku_count <- fuzzy_count <- none_count <- 0
+
+  results <- lapply(seq_len(nrow(ingredients)), function(i) {
+    ing <- ingredients[i, ]
+
+    # --- SKU match first ---
+    if (!is.na(ing$sku) && ing$sku != "") {
+      hit <- prices %>% filter(str_detect(str_to_upper(raw_name), fixed(ing$sku)))
+      if (nrow(hit) > 0) {
+        sku_count <<- sku_count + 1
+        return(data.frame(
+          ingredient = ing$ingredient, weight_lbs = ing$weight_lbs, weight_lbs_source = ing$weight_lbs_source, sku = ing$sku,
+          matched_name = hit$raw_name[1], price_numeric = hit$price_numeric[1],
+          price_unit = hit$price_unit[1], match_method = "SKU", match_score = 1.0,
+          stringsAsFactors = FALSE
+        ))
+      }
+    }
+
+    # --- Fuzzy name match ---
+    if (is.na(ing$clean_name) || ing$clean_name == "") {
+      none_count <<- none_count + 1
+      return(data.frame(
+        ingredient = ing$ingredient, weight_lbs = ing$weight_lbs, sku = ing$sku,
+        matched_name = NA, price_numeric = NA, price_unit = NA,
+        match_method = "NO MATCH", match_score = 0, stringsAsFactors = FALSE
+      ))
+    }
+
+    dists      <- stringdist(ing$clean_name, prices$clean_name, method = "jw")
+    best_idx   <- which.min(dists)
+    best_score <- 1 - dists[best_idx]
+
+    if (best_score >= (1 - threshold)) {
+      fuzzy_count <<- fuzzy_count + 1
+      return(data.frame(
+        ingredient = ing$ingredient, weight_lbs = ing$weight_lbs, weight_lbs_source = ing$weight_lbs_source, sku = ing$sku,
+        matched_name = prices$raw_name[best_idx], price_numeric = prices$price_numeric[best_idx],
+        price_unit = prices$price_unit[best_idx], match_method = "FUZZY",
+        match_score = round(best_score, 3), stringsAsFactors = FALSE
+      ))
+    }
+
+    none_count <<- none_count + 1
+    data.frame(
+      ingredient = ing$ingredient, weight_lbs = ing$weight_lbs, weight_lbs_source = ing$weight_lbs_source, sku = ing$sku,
+      matched_name = NA, price_numeric = NA, price_unit = NA,
+      match_method = "NO MATCH", match_score = round(best_score, 3),
+      stringsAsFactors = FALSE
+    )
+  })
+
+  out <- bind_rows(results)
+  message("SKU matches: ", sku_count,
+          "  |  Fuzzy matches: ", fuzzy_count,
+          "  |  No match: ", none_count)
+  out
+}
+
+matched <- match_prices(ingredients, prices)
+```
+
+## Step 4: Calculate Estimated Costs
+
+```{r calculate}
+result <- matched %>%
+  mutate(
+    estimated_value = case_when(
+      is.na(price_numeric)   ~ NA_real_,
+      price_unit == "per_lb" ~ round(weight_lbs * price_numeric, 2),
+      TRUE                   ~ NA_real_   # can't auto-calc non-per-lb units
+    ),
+    needs_review = case_when(
+      match_method == "NO MATCH"                   ~ "YES — no match found",
+      weight_lbs_source == "TO BE UPDATED"         ~ "YES — weight needs manual update",
+      match_method == "FUZZY" & match_score < 0.70 ~ "YES — low confidence match",
+      !is.na(price_unit) & price_unit != "per_lb"  ~ "YES — price not per lb, check unit",
+      TRUE                                         ~ ""
+    )
+  ) %>%
+  select(ingredient, weight_lbs, weight_lbs_source,sku, matched_name, match_method,
+         match_score, price_numeric, price_unit, estimated_value, needs_review)
+
+total <- sum(result$estimated_value, na.rm = TRUE)
+message("Total estimated cost: $", round(total, 2))
+message("Items needing review: ", sum(result$needs_review != ""))
+
+result
+```
+
+## Step 5: Summary & Output
+
+```{r output}
+# Print summary
+cat("================================================\n")
+cat(" TOTAL ESTIMATED COST:  $", round(total, 2), "\n")
+cat(" Items priced:          ", sum(!is.na(result$estimated_value)), "of", nrow(result), "\n")
+cat(" Items needing review:  ", sum(result$needs_review != ""), "\n")
+cat("================================================\n\n")
+
+# Items needing your attention
+cat("--- ITEMS NEEDING REVIEW ---\n")
+result %>%
+  filter(needs_review != "") %>%
+  select(ingredient, match_method, match_score, matched_name, needs_review) %>%
+  as.data.frame() %>%
+  print()
+
+# Save full output to CSV
+totals_row <- data.frame(
+  ingredient = "*** TOTAL ***", weight_lbs = sum(result$weight_lbs, na.rm = TRUE),
+  sku = "", matched_name = "", match_method = "", match_score = NA,
+  price_numeric = NA, price_unit = "", estimated_value = total, needs_review = "",
+  stringsAsFactors = FALSE
+)
+
+write_csv(bind_rows(result, totals_row), OUTPUT_FILE, na = "")
+message("Saved to: ", OUTPUT_FILE)
+```
+
+## Step 6: Quality Scorecard
+
+```{r scorecard, message=FALSE, warning=FALSE}
+library(knitr)
+library(kableExtra)
+
+total_ingredients <- nrow(result)
+
+# Match method counts
+n_sku        <- sum(result$match_method == "SKU")
+n_fuzzy_good <- sum(result$match_method == "FUZZY" & result$match_score >= 0.70)
+n_fuzzy_low  <- sum(result$match_method == "FUZZY" & result$match_score < 0.70)
+n_no_match   <- sum(result$match_method == "NO MATCH")
+
+# Pricing counts
+n_priced <- sum(!is.na(result$estimated_value))
+n_review <- sum(result$needs_review != "")
+n_clean  <- sum(result$needs_review == "")
+
+pct_matched <- paste0(round((n_sku + n_fuzzy_good + n_fuzzy_low) / total_ingredients * 100, 1), "%")
+pct_trusted <- paste0(round(n_clean / total_ingredients * 100, 1), "%")
+
+# Matching section
+matching <- data.frame(
+  Metric = c("Matched by SKU (exact)", "Matched by name — high confidence", 
+             "Matched by name — low confidence", "No match found"),
+  Count  = c(n_sku, n_fuzzy_good, n_fuzzy_low, n_no_match),
+  stringsAsFactors = FALSE
+)
+
+# Pricing section
+pricing <- data.frame(
+  Metric = c("Priced & ready to use", "Needs manual review"),
+  Count  = c(n_priced, n_review),
+  stringsAsFactors = FALSE
+)
+
+# Quality score section
+quality <- data.frame(
+  Metric = c("% ingredients matched", "% ingredients priced & trusted"),
+  Count  = c(pct_matched, pct_trusted),
+  stringsAsFactors = FALSE
+)
+
+# Matching table
+kable(matching, col.names = c("Matching", "Count"), align = c("l", "c")) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"), 
+                position = "left") %>%
+  row_spec(0, bold = TRUE, background = "#2c7a2c", color = "white") %>%
+  row_spec(which(matching$Metric == "No match found"), color = "#cc0000") %>%
+  row_spec(which(matching$Metric == "Matched by name — low confidence"), color = "#e07b00") %>%
+  row_spec(which(matching$Metric %in% c("Matched by SKU (exact)", 
+                                         "Matched by name — high confidence")), color = "#2c7a2c") %>%
+  footnote(general = paste("Total ingredients:", total_ingredients), general_title = "")
+```
+
+```{r scorecard_pricing, message=FALSE, warning=FALSE}
+# Pricing table
+kable(pricing, col.names = c("Pricing", "Count"), align = c("l", "c")) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"),
+                position = "left") %>%
+  row_spec(0, bold = TRUE, background = "#2c5f8a", color = "white") %>%
+  row_spec(which(pricing$Metric == "Needs manual review"), color = "#cc0000") %>%
+  row_spec(which(pricing$Metric == "Priced & ready to use"), color = "#2c7a2c")
+```
+
+```{r scorecard_quality, message=FALSE, warning=FALSE}
+# Quality score table
+kable(quality, col.names = c("Quality Score", ""), align = c("l", "c")) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"),
+                position = "left") %>%
+  row_spec(0, bold = TRUE, background = "#555555", color = "white") %>%
+  row_spec(1:2, bold = TRUE, font_size = 14)
+```
+
+## Next Steps
+
+Version 1 of this tool takes a scraped price list online and compares it to a manual inventory list to calculate prices of donated products. The "fuzzy logic" seems to work somewhat at 44% ingredient matched (thought only 12% trusted), this changes the role of the volunteer to more of a reviewer however, does not replace it.
+
+I propose a few areas of additional research or edits could further improve the model:
+
+1.  The source data - The original data is quite messy and while some of if could be fixed in R (e.g., spelling errors can be reviewed by fuzzy logic tools) others like new weight measures (e.g., bunches of carrots, ml for beverages) while conventional in produce name standards are difficult to fix and convert to standard weight. While code can vastly improve this raw data, it would also be helpful to advise inventory input personnel to be mindful when inputting data, perhaps more standard naming conventions could help.
+2.  Correct price list - The current model is comparing produce from one vendor to those listed by another. It is logical that many of the items would be difficult to match. This can be corrected easily by asking the correct vendor for approval to scrape their webpage.
+3.  Code updates - The current weight_lbs calculation is fairly accurate however, missed a few more difficult weight conventions (e.g., \# units x weight x \# boxes per case). This is a standard measure that can be incorporated into the code in future iterations. Currently, the weight_lbs column calculated to 95% accuracy (580 lbs actual vs. 550 lbs calculated) which is sufficient for estimation purposes.
+4.  Process improvements - The current process requires someone to post the weekly inventory sheet in github, future verison should aim to directly work off of the original google sheet and continue to iterate until most of the work can be run by an AI agent.
+
+Overall, I am happy with version 1 as an initial output. My next steps are to iterate on the data clean up and code updates areas proposed above and get the quality score to above 50% before presenting something to the volunteer manager for more collaboration.
+
+## References
+
+This tool was built with the assistance of \[Claude\](https://claude.ai), an AI assistant made by Anthropic, and uses produce pricing data from the \[Park Slope Food Coop\](https://www.foodcoop.com/produce) as a development data source.
